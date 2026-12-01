@@ -1,4 +1,27 @@
 /*
+MIT License
+
+Copyright (c) 2026 Animated ASCII Portrait contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+/*
  * Animated ASCII Portrait
  * ---------------------
  * Turns a photo into ASCII characters on a <canvas> and brings it to life in a
@@ -18,15 +41,16 @@
   const SCRAMBLE = "!<>-_\\/[]{}=+*^?#%@$&01";
   const FONT = "'Courier New', ui-monospace, Menlo, monospace";
   const CHAR_ASPECT = 0.6;             // monospace glyph width ÷ height
-    const REVEAL_SECONDS = 3.4;
+  const REVEAL_SECONDS = 3.4;
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   const canvas = document.getElementById("portrait");
-  const ctx = canvas.getContext("2d");
+  let ctx = canvas.getContext("2d");
 
   let settings = window.PORTRAIT_SETTINGS || {};
   let theme = "dark"; // "dark" | "paper"
   let image = null;
+  let cleanupFallback = false;
   let cells = [];        // every visible character of the portrait
   let grid = [];         // grid[row][col] -> cell or null
   let eyes = [];
@@ -36,7 +60,7 @@
   let mouseRadius = 180;
   let grain = null;
   let elapsed = reduceMotion ? 8 : 0, lastFrame = null, lastPaint = -Infinity, paused = false, dirty = true;
-  let options = { detail: 65, motion: reduceMotion ? 0 : 65, color: "original", removeBackground: true };
+  let options = { detail: 65, motion: reduceMotion ? 0 : 65, color: "original", contrast: 60, removeBackground: true };
   let debug = false;
 
   // Mouse: raw position, a smoothed position that glides after it, and a 0..1
@@ -83,12 +107,13 @@
 
     // Portrait fills the frame height and runs off the bottom edge, like a film close-up.
     const imgAspect = image.width / image.height;
+    cleanupFallback = false;
     const portraitH = Math.min(stage.h * 0.94, stage.w * 0.94 / imgAspect);
-    const charSize = 12.5 - options.detail * 0.085;
+    const charSize = 12.8 - options.detail * 0.092;
     const maxRows = Math.max(1, Math.floor(Math.sqrt(16000 * CHAR_ASPECT / imgAspect)));
     rows = Math.max(1, Math.min(maxRows, clamp(Math.round(portraitH / charSize), 16, 130)));   // chunky but detailed characters
     cols = clamp(Math.round((rows * imgAspect) / CHAR_ASPECT), 1, 240);
-    cellH = portraitH / rows; cellW = cellH * CHAR_ASPECT;
+    cellH = Math.min(portraitH / rows, stage.w * .94 / (cols * CHAR_ASPECT)); cellW = cellH * CHAR_ASPECT;
     offsetX = stage.x + (stage.w - cols * cellW) / 2;
     offsetY = stage.y + (stage.h - rows * cellH) / 2;
     mouseRadius = Math.max(100, stage.h * 0.16);
@@ -104,11 +129,27 @@
       const j = (clamp(r, 0, rows - 1) * cols + clamp(c, 0, cols - 1)) * 4;
       return (0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2]) / 255;
     };
-    const localMean = (c, r) => {
-      let sum = 0, n = 0;
-      for (let y = r - 2; y <= r + 2; y++) for (let x = c - 4; x <= c + 4; x++) { sum += lumAt(x, y); n++; }
-      return sum / n;
-    };
+    // Separable box filter with clamped edges: O(rows × cols), not 45 reads per glyph.
+    const horizontal = new Float32Array(cols * rows);
+    const means = new Float32Array(cols * rows);
+    for (let r = 0; r < rows; r++) {
+      let sum = 0;
+      for (let c = -4; c <= 4; c++) sum += lumAt(c, r);
+      for (let c = 0; c < cols; c++) {
+        horizontal[r * cols + c] = sum / 9;
+        sum += lumAt(c + 5, r) - lumAt(c - 4, r);
+      }
+    }
+    for (let c = 0; c < cols; c++) {
+      let sum = 0;
+      const at = r => horizontal[clamp(r, 0, rows - 1) * cols + c];
+      for (let r = -2; r <= 2; r++) sum += at(r);
+      for (let r = 0; r < rows; r++) {
+        means[r * cols + c] = sum / 5;
+        sum += at(r + 3) - at(r - 2);
+      }
+    }
+    const localMean = (c, r) => means[r * cols + c];
 
     // Background = transparent pixels, plus near-white pixels connected to the
     // photo's border (flood fill), so plain white backdrops disappear too.
@@ -127,6 +168,17 @@
       if (c < 0 || r < 0 || c >= cols || r >= rows || bgMask[r * cols + c] || !isBackdrop(c, r)) continue;
       bgMask[r * cols + c] = 1;
       stack.push(c + 1, r, c - 1, r, c, r + 1, c, r - 1);
+    }
+    // A pale image must not disappear just because it touches its own border.
+    if (options.removeBackground) {
+      let opaque = 0, retained = 0;
+      for (let i = 0; i < bgMask.length; i++) {
+        if (px[i * 4 + 3] >= 32) { opaque++; if (!bgMask[i]) retained++; }
+      }
+      if (opaque && retained < opaque * .04) {
+        cleanupFallback = true;
+        for (let i = 0; i < bgMask.length; i++) bgMask[i] = px[i * 4 + 3] < 32 ? 1 : 0;
+      }
     }
     const bgAt = (c, r) => c < 0 || r < 0 || c >= cols || r >= rows ? false : bgMask[r * cols + c];
 
@@ -154,14 +206,14 @@
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         const i = (r * cols + c) * 4;
-        // Skip the background, and trim one cell off its edge to remove halos.
-        if (px[i + 3] < 32 || bgAt(c, r) || (options.removeBackground && (bgAt(c - 1, r) || bgAt(c + 1, r) || bgAt(c, r - 1) || bgAt(c, r + 1)))) continue;
+        // Keep narrow foreground details; edge feathering handles halos.
+        if (px[i + 3] < 32 || bgAt(c, r)) continue;
         const R = px[i], G = px[i + 1], B = px[i + 2];
         // Brightness, with local contrast boosted so hair strands and features pop.
         const base = lumAt(c, r);
         const detail = base - localMean(c, r);
         const inHand = hand && pointInPoly(c / cols, r / rows, hand);
-        const lum = clamp(base + detail * 1.6, 0, 1);
+        const lum = clamp(base + detail * 1.25, 0, 1);
 
         const cell = { c, r, R, G, B, lum };
         // Face oval distance (1 = on the edge). Hair = darker cells outside the face.
@@ -215,12 +267,13 @@
 
     // Stretch the tones so the darkest 3% and brightest 3% use the full ramp.
     const sorted = cells.map((k) => k.lum).sort((a, b) => a - b);
-    const lo = sorted[Math.floor(sorted.length * 0.03)] || 0, hi = sorted[Math.floor(sorted.length * 0.97)] || 1;
-    for (const k of cells) if (!k.hand) k.lum = clamp((k.lum - lo) / (hi - lo || 1), 0, 1);
+    const lo = sorted[Math.floor(sorted.length * 0.03)] ?? 0, hi = sorted[Math.floor(sorted.length * 0.97)] ?? 1;
+    // Preserve the actual tone of nearly flat photos.
+    if (hi - lo > .08) for (const k of cells) if (!k.hand) k.lum = clamp((k.lum - lo) / (hi - lo), 0, 1);
 
     // Feather: how many cells each character is from the background (or the photo's edge).
     // Characters near the edge fade out, so the portrait melts into the backdrop.
-    const FEATHER = Math.max(1, Math.round(35 / cellH));   // ~60px soft edge, whatever the character size
+    const FEATHER = Math.max(1, Math.min(Math.round(35 / cellH), Math.floor(Math.min(rows, cols) / 4)));   // ~60px soft edge, whatever the character size
     const dist = new Float32Array(cols * rows).fill(FEATHER);
     const queue = [];
     for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
@@ -248,7 +301,7 @@
       }
     }
 
-    if (options.removeBackground && cols * rows < 16000) addFlyaways();
+    if (options.removeBackground && !cleanupFallback && cols * rows < 16000) addFlyaways();
     applyTheme();
     buildEyes();
   }
@@ -323,7 +376,8 @@
     for (const cell of cells) {
       const { lum, R, G, B } = cell;
       // High contrast: shadows thin out, skin and highlights become bright solid glyphs.
-      const n = clamp(((theme === "dark" ? lum : 1 - lum) - 0.04) / 0.92, 0, 1);
+      const tone = theme === "dark" ? lum : 1 - lum;
+      const n = clamp((tone - .5) * (.55 + options.contrast * .012) + .5, 0, 1);
       // Dark hair still gets light strokes; edge characters get lighter so the outline dissolves.
       const ink = (0.2 + 0.8 * Math.pow(n, 0.85)) * (0.45 + 0.55 * cell.fade);
       cell.ink = ink;
@@ -340,6 +394,7 @@
       cell.color = `rgb(${r},${g},${b})`;
     }
     // Film grain texture, made once.
+    if (grain) return;
     grain = document.createElement("canvas");
     grain.width = grain.height = 160;
     const g = grain.getContext("2d");
@@ -377,20 +432,23 @@
     const period = 4.2;
     const n = Math.floor(t / period);
     const local = t - n * period - hash(n, 3) * 1.5;
-    const one = (x) => (x > 0 && x < 0.22 ? Math.sin((x / 0.22) * Math.PI) : 0);
+    const one = x => x < 0 || x > .26 ? 0 : x < .095 ? smooth(0, .095, x) : 1 - smooth(.095, .26, x);
     return Math.max(one(local), hash(n, 9) > 0.7 ? one(local - 0.3) : 0);
   }
 
   // ---------- Draw one frame ----------
   function frame(now) {
     requestAnimationFrame(frame);
-    const delta = lastFrame === null ? 0 : Math.min((now - lastFrame) / 1000, 0.1);
+    const delta = lastFrame === null ? 0 : Math.min((now - lastFrame) / 1000, 0.25);
     lastFrame = now;
     if (!paused && options.motion > 0 && !document.hidden) elapsed += delta;
-    if ((!dirty && (paused || options.motion === 0 || document.hidden)) || (!dirty && now - lastPaint < 33)) return;
+    if ((!dirty && (paused || options.motion === 0 || document.hidden)) || (!dirty && now - lastPaint < (cells.length > 10000 ? 42 : 33))) return;
     dirty = false; lastPaint = now;
+    render(options.motion === 0 ? 8 : elapsed);
+  }
+
+  function render(t) {
     const W = stage.w, H = stage.h;
-    const t = options.motion === 0 ? 8 : elapsed;
     const motion = options.motion / 100;   // hold still during set-up
     const dark = theme === "dark";
     const S = stage;
@@ -420,7 +478,7 @@
     const zoom = (1 + (1 - intro) * 0.9 * motion) *
                  (1 + motion * 0.05 * smooth(REVEAL_SECONDS, REVEAL_SECONDS + 5, t) * (0.5 - 0.5 * Math.cos(t * 0.14)));
     const driftX = Math.sin(t * 0.21) * 8 * motion, driftY = Math.cos(t * 0.17) * 5 * motion;
-    const breathe = Math.sin(t * 1.25) * motion;  // ~12 breaths a minute
+    const breathe = (Math.sin(t * 1.25) + .12 * Math.sin(t * 2.5)) * motion;  // ~12 breaths a minute
     ctx.save();
     ctx.translate(fx + driftX, fy + driftY);
     ctx.scale(zoom, zoom);
@@ -628,7 +686,7 @@
   function drawBloom(W, H) {
     const bw = Math.ceil(W / 3), bh = Math.ceil(H / 3);
     if (bloom.width !== bw || bloom.height !== bh) { bloom.width = bw; bloom.height = bh; }
-    bctx.drawImage(canvas, 0, 0, bloom.width, bloom.height);
+    bctx.drawImage(ctx.canvas, 0, 0, bloom.width, bloom.height);
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
     ctx.globalAlpha = 0.6;
@@ -640,7 +698,7 @@
   // Finishing touches over the whole frame: vignette, film grain, fade from black.
   function drawLens(t, dark) {
     const S = stage, cx = S.x + S.w / 2, cy = S.y + S.h / 2;
-    const vig = ctx.createRadialGradient(cx, cy, S.h * 0.45, cx, cy, S.w * 0.66);
+    const vig = ctx.createRadialGradient(cx, cy, Math.min(S.h, S.w) * .42, cx, cy, Math.max(S.w, S.h) * .66);
     vig.addColorStop(0, "rgba(0,0,0,0)");
     vig.addColorStop(1, dark ? "rgba(0,0,0,0.6)" : "rgba(0,0,0,0.25)");
     ctx.fillStyle = vig;
@@ -660,16 +718,62 @@
     if (fadeIn > 0) { ctx.fillStyle = `rgba(0,0,0,${fadeIn})`; ctx.fillRect(S.x, S.y, S.w, S.h); }
   }
 
+  // Draw at export resolution instead of enlarging an already rasterized preview.
+  // Exports do not advance the live scene or modify its pointer state.
+  function renderTo(target, time = elapsed, neutralPointer = false) {
+    const previous = ctx, mouseState = {...mouse}, gazeState = {...gaze}, rippleState = ripples.slice();
+    try {
+      ctx = target.getContext("2d");
+      ctx.setTransform(target.width / stage.w, 0, 0, target.height / stage.h, 0, 0);
+      if (neutralPointer) {
+        mouse.active = false; mouse.presence = 0; gaze.x = gaze.y = 0; ripples.length = 0;
+      }
+      render(options.motion === 0 ? 8 : time);
+    } finally {
+      ctx = previous; Object.assign(mouse, mouseState); Object.assign(gaze, gazeState);
+      ripples.splice(0, ripples.length, ...rippleState);
+    }
+  }
+
+  function exportCanvas(longEdge) {
+    const target = document.createElement("canvas");
+    const scale = longEdge / Math.max(stage.w, stage.h);
+    target.width = Math.max(1, Math.round(stage.w * scale));
+    target.height = Math.max(1, Math.round(stage.h * scale));
+    return target;
+  }
+
   // Public API: the UI and the renderer can evolve independently.
-  function load(src, newSettings) {
+  function load(src, newSettings, reveal = false) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
-        image = img; settings = newSettings || { face: { x: .5, y: .4, w: .2, h: .26 }, eyes: [] };
-        elapsed = options.motion === 0 ? 8 : 0; paused = false; ripples.length = 0; mouse.active = false; mouse.presence = 0; gaze.x = gaze.y = 0;
-        build(); resolve({ width: img.width, height: img.height });
+        const previous = { image, settings, elapsed, paused };
+        try {
+          // Normalize large phone photos once; repeated slider changes stay cheap.
+          const scale = Math.min(1, 2048 / Math.max(img.naturalWidth, img.naturalHeight));
+          const bitmap = document.createElement("canvas");
+          bitmap.width = Math.max(1, Math.round(img.naturalWidth * scale));
+          bitmap.height = Math.max(1, Math.round(img.naturalHeight * scale));
+          const bitmapCtx = bitmap.getContext("2d");
+          bitmapCtx.imageSmoothingQuality = "high";
+          bitmapCtx.drawImage(img, 0, 0, bitmap.width, bitmap.height);
+          // Check origin cleanliness before replacing a previously working portrait.
+          bitmapCtx.getImageData(0, 0, 1, 1);
+          image = bitmap;
+          settings = newSettings || { face: { x: .5, y: .4, w: .2, h: .26 }, eyes: [] };
+          elapsed = reveal && options.motion > 0 ? .65 : 8;
+          paused = false; ripples.length = 0; mouse.active = false; mouse.presence = 0; gaze.x = gaze.y = 0;
+          build();
+          if (!cells.length) throw new Error("This image has no visible pixels. Choose another photo.");
+          resolve({ width: img.naturalWidth, height: img.naturalHeight });
+        } catch (error) {
+          image = previous.image; settings = previous.settings; elapsed = previous.elapsed; paused = previous.paused;
+          if (image) build(); else { cells = []; grid = []; dirty = true; }
+          reject(new Error(error.name === "SecurityError" ? "The browser blocked access to image pixels. Use the photo picker or the standalone edition." : error.message || "Unable to render this image."));
+        }
       };
-      img.onerror = () => reject(new Error("This image could not be opened."));
+      img.onerror = () => reject(new Error("This image could not be opened. Try a PNG, JPEG or WebP photo."));
       img.src = src;
     });
   }
@@ -677,7 +781,7 @@
     const rebuild = next.detail !== undefined && next.detail !== options.detail || next.removeBackground !== undefined && next.removeBackground !== options.removeBackground;
     Object.assign(options, next);
     if (next.theme) theme = next.theme;
-    if (options.motion === 0) { elapsed = Math.max(elapsed, 8); ripples.length = 0; mouse.presence = 0; }
+    if (options.motion === 0) { elapsed = Math.max(elapsed, 8); ripples.length = 0; mouse.presence = 0; gaze.x = gaze.y = 0; }
     if (rebuild) build(); else applyTheme();
     dirty = true;
   }
@@ -704,8 +808,18 @@
     pause(value) { paused = value; if (!value) dirty = true; },
     replay() { elapsed = options.motion === 0 ? 8 : 0; ripples.length = 0; paused = false; dirty = true; },
     getSettings() { return JSON.parse(JSON.stringify(settings)); },
-    snapshot() { return new Promise(resolve => canvas.toBlob(resolve, "image/png")); },
-    getStats() { return { characters: cells.length, columns: cols, rows }; }
+    snapshot() {
+      return new Promise((resolve, reject) => {
+        try {
+          const target = exportCanvas(2048);
+          renderTo(target);
+          target.toBlob(blob => blob ? resolve(blob) : reject(new Error("Empty canvas export")), "image/png");
+        } catch (error) { reject(error); }
+      });
+    },
+    exportCanvas, renderTo,
+    getTime() { return elapsed; },
+    getStats() { return { characters: cells.length, columns: cols, rows, cleanupFallback }; }
   };
   build(); requestAnimationFrame(frame);
 })();

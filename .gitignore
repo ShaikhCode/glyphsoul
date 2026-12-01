@@ -5,3 +5,9 @@ node_modules/
 my-portrait.js
 private/
 *.local.json
+
+# Locally exported portraits and settings
+/glyphsoul.png
+/glyphsoul.gif
+/glyphsoul-settings.json
+/photos/
